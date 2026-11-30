@@ -320,7 +320,7 @@
 				DEVELOPMENT_TEAM = 325ZCV49Y4;
 				ENABLE_PREVIEWS = YES;
 				INFOPLIST_FILE = UpNext/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = WhatsUpNext;
+				INFOPLIST_KEY_CFBundleDisplayName = "Up Next";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -346,7 +346,7 @@
 				DEVELOPMENT_TEAM = 325ZCV49Y4;
 				ENABLE_PREVIEWS = YES;
 				INFOPLIST_FILE = UpNext/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = WhatsUpNext;
+				INFOPLIST_KEY_CFBundleDisplayName = "Up Next";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = (
