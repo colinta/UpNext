@@ -4,7 +4,7 @@
 
 
 import Foundation
-import EventKit
+import UIKit
 import SwiftUI
 
 private let calendar = Calendar.current
@@ -18,11 +18,14 @@ private extension Date {
     }
 }
 
+@MainActor
 class EventController: ObservableObject {
     struct SelectedCalendar {
         let isSelected: Bool
         let title: String
+        /// `SourceCalendar.id` (unique across sources).
         let id: String
+        let source: CalendarSourceKind
     }
 
     struct Event {
@@ -44,9 +47,9 @@ class EventController: ObservableObject {
         let title: String
         let startDate: Date
         let endDate: Date
-        let status: EKParticipantStatus
+        let status: AttendeeStatus
 
-        init(id: String, title: String, startDate: Date, endDate: Date, status: EKParticipantStatus) {
+        init(id: String, title: String, startDate: Date, endDate: Date, status: AttendeeStatus) {
             // EventKit can reuse an identifier across occurrences of a recurring
             // event. List identity and dismissal must identify one occurrence.
             self.id = "\(id)|\(startDate.timeIntervalSinceReferenceDate)"
@@ -154,26 +157,32 @@ class EventController: ObservableObject {
         }
     }
     
-    let eventStore = EKEventStore()
+    private static let ignoredIdsKey = "ignoredCalendarIds"
+    private static let legacyIgnoredIdsKey = "EKCalendar.ignoredIds"
+
+    let sources: [any CalendarSource]
     var dismissedEvents: [Event] = []
 
-    @Published var selectedCalendars: [SelectedCalendar] = []
-    private var calendars: [EKCalendar] = []
-    private var ignoredIds: [String]
-
-    @Published var isRequestingAccess = false
-    @Published var events: [Event]? = nil
-    @Published var lastFetched: Date? = nil
+    @Published private(set) var linkStates: [CalendarSourceKind: LinkState] = [:]
+    /// Last error per source (cleared on the next successful fetch).
+    @Published private(set) var errors: [CalendarSourceKind: String] = [:]
+    @Published private(set) var selectedCalendars: [SelectedCalendar] = []
+    @Published private(set) var events: [Event]? = nil
+    @Published private(set) var lastFetched: Date? = nil
     @Published var soonEvent: Event?
+
+    private var ignoredIds: Set<String>
+    private var calendars: [CalendarSourceKind: [SourceCalendar]] = [:]
+    private var rawEvents: [CalendarSourceKind: [CalendarEvent]] = [:]
+    private var lastRefresh: [CalendarSourceKind: Date] = [:]
+    private var inFlight: Set<CalendarSourceKind> = []
+    private var pendingRefresh: Set<CalendarSourceKind> = []
+    private var activeObserver: NSObjectProtocol?
 
     var lastFetchedAgo: Int? {
         lastFetched.map { Int(Date().timeIntervalSince1970 - $0.timeIntervalSince1970) }
     }
-    
-    var authorizationStatus: EKAuthorizationStatus {
-        EKEventStore.authorizationStatus(for: EKEntityType.event)
-    }
-    
+
     var nextEvents: [Event] {
         guard let events = events else { return [] }
         return events.filter { $0.startDate > Date() }
@@ -184,37 +193,228 @@ class EventController: ObservableObject {
         return events.filter { $0.endDate > Date() && $0.startDate < Date() }
     }
 
+    func linkState(_ kind: CalendarSourceKind) -> LinkState {
+        linkStates[kind] ?? .notLinked
+    }
+
+    var hasLinkedSource: Bool {
+        linkStates.values.contains(.linked)
+    }
+
+    var isLinking: Bool {
+        linkStates.values.contains(.linking)
+    }
+
+    var hasErrors: Bool {
+        !errors.isEmpty
+    }
+
     let nowOffset: TimeInterval
 
-    init(nowOffset: TimeInterval = 0) {
+    init(
+        nowOffset: TimeInterval = 0,
+        sources: [any CalendarSource]? = nil
+    ) {
+        let sources = sources ?? [AppleCalendarSource(), GoogleCalendarSource()]
         self.nowOffset = nowOffset
+        self.sources = sources
+        self.ignoredIds = Self.loadIgnoredIds()
 
-        if let ignoredIds = UserDefaults.standard.array(forKey: "EKCalendar.ignoredIds") as? [String] {
-            self.ignoredIds = ignoredIds
+        for source in sources {
+            let kind = source.kind
+            source.onChange = { [weak self] in
+                self?.sourceDidChange(kind)
+            }
+        }
+        syncLinkStates()
+
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshAll()
+            }
+        }
+
+        tick()
+    }
+
+    deinit {
+        if let activeObserver {
+            NotificationCenter.default.removeObserver(activeObserver)
+        }
+    }
+
+    private static func loadIgnoredIds() -> Set<String> {
+        let defaults = UserDefaults.standard
+        if let ids = defaults.array(forKey: ignoredIdsKey) as? [String] {
+            return Set(ids)
+        }
+        // Before multiple sources, ids were bare EventKit calendar identifiers.
+        let legacy = defaults.array(forKey: legacyIgnoredIdsKey) as? [String] ?? []
+        let migrated = Set(legacy.map { "\(CalendarSourceKind.apple.rawValue):\($0)" })
+        defaults.set(Array(migrated), forKey: ignoredIdsKey)
+        return migrated
+    }
+
+    private func source(_ kind: CalendarSourceKind) -> (any CalendarSource)? {
+        sources.first { $0.kind == kind }
+    }
+
+    // MARK: Linking
+
+    func link(_ kind: CalendarSourceKind) {
+        guard let source = source(kind) else { return }
+        errors[kind] = nil
+        Task {
+            do {
+                try await source.link()
+            } catch GoogleAuthError.cancelled {
+                // User backed out; nothing to report.
+            } catch {
+                errors[kind] = error.localizedDescription
+            }
+            sourceDidChange(kind)
+        }
+    }
+
+    func unlink(_ kind: CalendarSourceKind) {
+        source(kind)?.unlink()
+        sourceDidChange(kind)
+    }
+
+    private func syncLinkStates() {
+        var states: [CalendarSourceKind: LinkState] = [:]
+        for source in sources {
+            states[source.kind] = source.linkState
+        }
+        if states != linkStates {
+            linkStates = states
+        }
+    }
+
+    private func sourceDidChange(_ kind: CalendarSourceKind) {
+        syncLinkStates()
+        if linkState(kind) == .linked {
+            refresh(kind)
         } else {
-            self.ignoredIds = []
-        }
-
-        if authorizationStatus == .fullAccess {
-            fetchEvents()
+            calendars[kind] = nil
+            rawEvents[kind] = nil
+            lastRefresh[kind] = nil
+            updateSelectedCalendars()
+            recompute()
         }
     }
 
-    func requestAccess() {
-        isRequestingAccess = true
-        eventStore.requestFullAccessToEvents(completion: _requestAccessCompletion)
+    // MARK: Fetching
+
+    /// Called frequently (timer). Starts any due source refreshes, and
+    /// recomputes the visible events from the cache (countdowns, ended events,
+    /// "soon" event).
+    func tick() {
+        // Permission can change outside the app (Settings).
+        syncLinkStates()
+        let now = Date()
+        for source in sources where source.linkState == .linked && !inFlight.contains(source.kind) {
+            let isDue = lastRefresh[source.kind].map { now.timeIntervalSince($0) >= source.refreshInterval } ?? true
+            if isDue {
+                refresh(source.kind)
+            }
+        }
+        recompute()
     }
 
-    private func _requestAccessCompletion(accessGranted: Bool, error: Error?) {
-        DispatchQueue.main.async {
-            self.isRequestingAccess = false
+    func refreshAll() {
+        syncLinkStates()
+        for source in sources where source.linkState == .linked {
+            refresh(source.kind)
+        }
+    }
 
-            if accessGranted {
-                self.fetchEvents()
+    /// Fetches now. If a fetch is already running, another one runs after it
+    /// (its results may predate whatever triggered this call).
+    private func refresh(_ kind: CalendarSourceKind) {
+        guard !inFlight.contains(kind) else {
+            pendingRefresh.insert(kind)
+            return
+        }
+        guard let source = source(kind), source.linkState == .linked else { return }
+
+        inFlight.insert(kind)
+        Task {
+            await performRefresh(source)
+            inFlight.remove(kind)
+            lastRefresh[kind] = Date()
+            if pendingRefresh.remove(kind) != nil {
+                refresh(kind)
             }
         }
     }
-    
+
+    private func performRefresh(_ source: any CalendarSource) async {
+        let kind = source.kind
+        let now = Date(timeIntervalSinceNow: nowOffset)
+        let start = calendar.startOfDay(for: now)
+        guard let end = calendar.date(byAdding: DateComponents(day: 2), to: now) else { return }
+
+        do {
+            let sourceCalendars = try await source.fetchCalendars()
+            let included = sourceCalendars.filter { !ignoredIds.contains($0.id) }
+            let fetched = try await source.fetchEvents(in: included, from: start, to: end)
+
+            // Unlinked while the request was in flight.
+            guard source.linkState == .linked else { return }
+            calendars[kind] = sourceCalendars
+            rawEvents[kind] = fetched
+            errors[kind] = nil
+            lastFetched = Date()
+        } catch {
+            errors[kind] = error.localizedDescription
+        }
+
+        syncLinkStates()
+        if source.linkState != .linked {
+            // e.g. Google refresh token was revoked.
+            calendars[kind] = nil
+            rawEvents[kind] = nil
+        }
+        updateSelectedCalendars()
+        recompute()
+    }
+
+    // MARK: Calendar selection
+
+    func toggle(_ selectedCalendar: SelectedCalendar) {
+        if ignoredIds.contains(selectedCalendar.id) {
+            ignoredIds.remove(selectedCalendar.id)
+        } else {
+            ignoredIds.insert(selectedCalendar.id)
+        }
+        UserDefaults.standard.set(Array(ignoredIds), forKey: Self.ignoredIdsKey)
+
+        updateSelectedCalendars()
+        // Hiding is instant (filtered in recompute); showing needs a fetch.
+        recompute()
+        refresh(selectedCalendar.source)
+    }
+
+    private func updateSelectedCalendars() {
+        selectedCalendars = sources.flatMap { source in
+            (calendars[source.kind] ?? []).map { calendar in
+                SelectedCalendar(
+                    isSelected: !ignoredIds.contains(calendar.id),
+                    title: calendar.title,
+                    id: calendar.id,
+                    source: source.kind
+                )
+            }
+        }
+    }
+
+    // MARK: Events
+
     func dismiss() {
         guard let event = soonEvent else { return }
         self.soonEvent = nil
@@ -225,103 +425,66 @@ class EventController: ObservableObject {
         dismissedEvents.contains(where: { $0.id == event.id })
     }
 
-    func toggle(_ selectedCalendar: SelectedCalendar) {
-        guard
-            let calendar = calendars.first(where: { $0.calendarIdentifier == selectedCalendar.id })
-        else {
-            return
-        }
-
-        if ignoredIds.contains(calendar.calendarIdentifier) {
-            ignoredIds = ignoredIds.filter { $0 != calendar.calendarIdentifier }
-        }
-        else {
-            ignoredIds = ignoredIds + [calendar.calendarIdentifier]
-        }
-        UserDefaults.standard.set(ignoredIds, forKey: "EKCalendar.ignoredIds")
-
-        selectedCalendars = calendars.map { calendar in
-            SelectedCalendar(
-                isSelected: !ignoredIds.contains(calendar.calendarIdentifier),
-                title: calendar.title,
-                id: calendar.calendarIdentifier
-            )
-        }
-    }
-    
-    func fetchEvents() {
-        guard authorizationStatus == .fullAccess else { return }
-
-        calendars = eventStore.calendars(for: .event)
-        selectedCalendars = calendars.map { calendar in
-            SelectedCalendar(
-                isSelected: !ignoredIds.contains(calendar.calendarIdentifier),
-                title: calendar.title,
-                id: calendar.calendarIdentifier
-            )
-        }
-
-        let includedCalendars = calendars.filter { calendar in
-            !ignoredIds.contains(calendar.calendarIdentifier)
-        }
-
+    private func recompute() {
         let now = Date(timeIntervalSinceNow: self.nowOffset)
         self.dismissedEvents = self.dismissedEvents.filter { $0.endDate > now }
 
-        let isStale = lastFetched.map({ now.timeIntervalSince1970 - $0.timeIntervalSince1970 > 60 }) ?? true
-        if isStale {
-            eventStore.refreshSourcesIfNecessary()
-            lastFetched = now
+        let loadedSources = sources.filter { linkState($0.kind) == .linked && rawEvents[$0.kind] != nil }
+        guard !loadedSources.isEmpty else {
+            if events != nil { events = nil }
+            soonEvent = nil
+            return
         }
 
-        let laterComponents = DateComponents(day: 2)
-        let today = calendar.date(bySettingHour: 0, minute: 0, second: 0, of: now)
-        guard
-            let later = calendar.date(byAdding: laterComponents, to: now),
-            let today = today
-            else { return }
-        
-        let predicate = eventStore.predicateForEvents(withStart: today, end: later, calendars: includedCalendars)
-        let allEvents: [Event] = eventStore.events(matching: predicate).compactMap { event in
-            guard event.availability != .free, let startDate = event.startDate, let endDate = event.endDate else { return nil }
-			if let notes = event.notes, notes.contains("focus time") || notes.contains("#ignore") {
-				return nil
-			}
+        // When the same meeting comes from more than one source (e.g. a Google
+        // account that is also synced into Apple Calendar), keep the copy from
+        // the source that updates fastest (Google, since it's read directly).
+        let preferred = loadedSources.sorted { $0.kind == .google && $1.kind != .google }
+        var seenKeys: Set<String> = []
+        var allEvents: [Event] = []
+        for source in preferred {
+            var sourceKeys: Set<String> = []
+            for event in rawEvents[source.kind] ?? [] {
+                guard
+                    !ignoredIds.contains("\(source.kind.rawValue):\(event.calendarID)"),
+                    !event.isFree,
+                    !event.isAllDay,
+                    event.endDate > now
+                else { continue }
+                if let notes = event.notes, notes.contains("focus time") || notes.contains("#ignore") {
+                    continue
+                }
+                guard event.status == .accepted || event.startDate > now else { continue }
 
-            let defaultStatus: EKParticipantStatus
-            if event.attendees?.count ?? 0 == 0 {
-                defaultStatus = .accepted
-            } else {
-                defaultStatus = .unknown
+                if let externalID = event.externalID {
+                    let key = "\(externalID)|\(event.startDate.timeIntervalSinceReferenceDate)"
+                    guard !seenKeys.contains(key) else { continue }
+                    sourceKeys.insert(key)
+                }
+
+                allEvents.append(Event(
+                    id: "\(source.kind.rawValue):\(event.id)",
+                    title: event.title,
+                    startDate: event.startDate,
+                    endDate: event.endDate,
+                    status: event.status
+                ))
             }
-            let newEvent = Event(
-                id: event.eventIdentifier,
-                title: event.title,
-                startDate: startDate,
-                endDate: endDate,
-                status: event.attendees?.first(where: { participant in
-                    participant.isCurrentUser
-                })?.participantStatus ?? defaultStatus
-            )
-
-            guard endDate > now, !event.isAllDay else { return nil }
-            guard newEvent.status == .accepted || event.startDate > now else { return nil }
-
-            return newEvent
+            seenKeys.formUnion(sourceKeys)
         }
 
         self.events = allEvents.sorted { $0.startDate < $1.startDate }
 
-		if let soonEvent = self.soonEvent,
-		   !allEvents.contains(where: { $0.id == soonEvent.id }) ||
-		   soonEvent.startDate.timeIntervalSinceNow < -300 ||
-			soonEvent.endDate.timeIntervalSinceNow < 0
-		{
-			self.soonEvent = nil
-		}
-		
-		if self.soonEvent == nil {
-			self.soonEvent = allEvents.first(where: {
+        if let soonEvent = self.soonEvent,
+           !allEvents.contains(where: { $0.id == soonEvent.id }) ||
+           soonEvent.startDate.timeIntervalSinceNow < -300 ||
+            soonEvent.endDate.timeIntervalSinceNow < 0
+        {
+            self.soonEvent = nil
+        }
+
+        if self.soonEvent == nil {
+            self.soonEvent = self.events?.first(where: {
                 $0.startDate > now
                 && $0.isSoon
                 && !isDismissed($0)

@@ -15,6 +15,10 @@
 		1D4FC9E5251127D000AC1088 /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 1D4FC9E3251127D000AC1088 /* LaunchScreen.storyboard */; };
 		1DD26B5B2915662A00821FEF /* Stripes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DD26B5A2915662A00821FEF /* Stripes.swift */; };
 		1DDAA0C628EB314C002DA3BD /* EventController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DDAA0C528EB314C002DA3BD /* EventController.swift */; };
+		1DE0C0A02A00000000000002 /* CalendarSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DE0C0A02A00000000000001 /* CalendarSource.swift */; };
+		1DE0C0A02A00000000000004 /* AppleCalendarSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DE0C0A02A00000000000003 /* AppleCalendarSource.swift */; };
+		1DE0C0A02A00000000000006 /* GoogleCalendarSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DE0C0A02A00000000000005 /* GoogleCalendarSource.swift */; };
+		1DE0C0A02A00000000000008 /* GoogleAuth.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DE0C0A02A00000000000007 /* GoogleAuth.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -28,6 +32,10 @@
 		1D4FC9E6251127D000AC1088 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		1DD26B5A2915662A00821FEF /* Stripes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Stripes.swift; sourceTree = "<group>"; };
 		1DDAA0C528EB314C002DA3BD /* EventController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = EventController.swift; sourceTree = "<group>"; };
+		1DE0C0A02A00000000000001 /* CalendarSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarSource.swift; sourceTree = "<group>"; };
+		1DE0C0A02A00000000000003 /* AppleCalendarSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleCalendarSource.swift; sourceTree = "<group>"; };
+		1DE0C0A02A00000000000005 /* GoogleCalendarSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoogleCalendarSource.swift; sourceTree = "<group>"; };
+		1DE0C0A02A00000000000007 /* GoogleAuth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoogleAuth.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -61,6 +69,10 @@
 			isa = PBXGroup;
 			children = (
 				1DDAA0C528EB314C002DA3BD /* EventController.swift */,
+				1DE0C0A02A00000000000001 /* CalendarSource.swift */,
+				1DE0C0A02A00000000000003 /* AppleCalendarSource.swift */,
+				1DE0C0A02A00000000000005 /* GoogleCalendarSource.swift */,
+				1DE0C0A02A00000000000007 /* GoogleAuth.swift */,
 				1D4FC9D8251127CD00AC1088 /* AppDelegate.swift */,
 				1D4FC9DA251127CD00AC1088 /* SceneDelegate.swift */,
 				1D4FC9DC251127CD00AC1088 /* ContentView.swift */,
@@ -157,6 +169,10 @@
 				1DD26B5B2915662A00821FEF /* Stripes.swift in Sources */,
 				1D4FC9DB251127CD00AC1088 /* SceneDelegate.swift in Sources */,
 				1DDAA0C628EB314C002DA3BD /* EventController.swift in Sources */,
+				1DE0C0A02A00000000000002 /* CalendarSource.swift in Sources */,
+				1DE0C0A02A00000000000004 /* AppleCalendarSource.swift in Sources */,
+				1DE0C0A02A00000000000006 /* GoogleCalendarSource.swift in Sources */,
+				1DE0C0A02A00000000000008 /* GoogleAuth.swift in Sources */,
 				1D4FC9DD251127CD00AC1088 /* ContentView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

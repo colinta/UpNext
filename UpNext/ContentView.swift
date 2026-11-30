@@ -3,52 +3,49 @@
 //
 
 import SwiftUI
-import EventKit
+import Combine
 
 typealias Event = EventController.Event
 var textToCopy = ""
 
 struct ContentView: View {
-    @ObservedObject var controller = EventController()
+    @StateObject var controller = EventController()
     @State var selectingCalendars = false
-    @State var didTick = false
     let timer = Timer.publish(every: 0.2, on: .main, in: .common).autoconnect()
 
     var body: some View {
         Group {
-            if controller.soonEvent != nil {
-                controller.soonEvent.map { soonEvent in
-                    SoonEventView(soonEvent)
-                        .onTap {
-                            self.controller.dismiss()
-                        }
-                }
+            if let soonEvent = controller.soonEvent {
+                SoonEventView(soonEvent)
+                    .onTap {
+                        self.controller.dismiss()
+                    }
             }
-            else if controller.isRequestingAccess {
-                Text("Requesting permission")
+            else if !controller.hasLinkedSource {
+                LinkSourcesView(controller: controller)
             }
-            else if controller.authorizationStatus == .denied {
-                Text("Access to Events has been denied")
-            }
-            else if controller.authorizationStatus == .notDetermined {
-                Button(action: {
-                    self.controller.requestAccess()
-                }) {
-                   Text("To use this app we will need access to your calendar(s).")
-               }
-            }
-            else if let events = controller.events {
+            else {
                 // System navigation bar + toolbar items let iOS place the
                 // controls correctly (including vertical bars on iPhone Duo).
                 NavigationStack {
-                    EventsView(events)
+                    EventsView(controller.events ?? [])
                         .onCalendarsTap { selectingCalendars = true }
+                        .isLoading(controller.events == nil)
+                        .hasErrors(controller.hasErrors)
                 }
                 .sheet(isPresented: $selectingCalendars) {
                     CalendarsView(
                         controller.selectedCalendars,
+                        linkStates: controller.linkStates,
+                        errors: controller.errors,
                         onToggle: { calendar in
                             controller.toggle(calendar)
+                        },
+                        onLink: { kind in
+                            controller.link(kind)
+                        },
+                        onUnlink: { kind in
+                            controller.unlink(kind)
                         }
                     )
                         .onDismiss {
@@ -57,8 +54,110 @@ struct ContentView: View {
                 }
             }
         }.onReceive(timer) { _ in
-            self.controller.fetchEvents()
+            self.controller.tick()
         }
+    }
+}
+
+/// Shown at launch until at least one calendar source is linked.
+struct LinkSourcesView: View {
+    @ObservedObject var controller: EventController
+
+    var body: some View {
+        VStack(spacing: 24) {
+            Spacer()
+            Image(systemName: "calendar")
+                .font(.system(size: 56))
+                .foregroundStyle(.tint)
+            Text("To use this app we will need access to your calendar(s).")
+                .multilineTextAlignment(.center)
+            VStack(spacing: 16) {
+                ForEach(CalendarSourceKind.allCases) { kind in
+                    LinkSourceButton(
+                        kind: kind,
+                        state: controller.linkState(kind),
+                        error: controller.errors[kind],
+                        isProminent: true,
+                        onLink: { controller.link(kind) }
+                    )
+                }
+            }
+            Spacer()
+        }
+        .padding()
+        .frame(maxWidth: 500)
+    }
+}
+
+/// "Use Apple Calendar" / "Sign in with Google", or the reason it can't be
+/// used.
+struct LinkSourceButton: View {
+    let kind: CalendarSourceKind
+    let state: LinkState
+    let error: String?
+    var isProminent = false
+    let onLink: () -> Void
+
+    @Environment(\.openURL) private var openURL
+
+    var systemImage: String {
+        switch kind {
+        case .apple: return "calendar"
+        case .google: return "g.circle"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: isProminent ? .center : .leading, spacing: 6) {
+            switch state {
+            case .linked:
+                EmptyView()
+            case .linking:
+                HStack {
+                    ProgressView()
+                    Text(kind == .google ? "Signing in to Google…" : "Requesting permission…")
+                }
+            case .notLinked:
+                button(kind.linkActionTitle, systemImage: systemImage, action: onLink)
+            case .denied:
+                button("Open Settings", systemImage: "gear") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        openURL(url)
+                    }
+                }
+                caption("Access to \(kind.displayName) has been denied.")
+            case let .unavailable(reason):
+                button(kind.linkActionTitle, systemImage: systemImage, action: {})
+                    .disabled(true)
+                caption(reason)
+            }
+            if let error {
+                caption(error).foregroundStyle(.red)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func button(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
+        if isProminent {
+            Button(action: action) {
+                Label(title, systemImage: systemImage)
+                    .frame(minWidth: 220)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+        } else {
+            Button(action: action) {
+                Label(title, systemImage: systemImage)
+            }
+        }
+    }
+
+    private func caption(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(isProminent ? .center : .leading)
     }
 }
 
@@ -128,29 +227,91 @@ struct SoonEventView: View {
 
 struct CalendarsView: View {
     let calendars: [EventController.SelectedCalendar]
+    let linkStates: [CalendarSourceKind: LinkState]
+    let errors: [CalendarSourceKind: String]
     let onToggle: (_: EventController.SelectedCalendar) -> Void
-    let onDismiss: (() -> Void)?
+    let onLink: (_: CalendarSourceKind) -> Void
+    let onUnlink: (_: CalendarSourceKind) -> Void
+    var onDismiss: (() -> Void)?
 
-    init(_ calendars: [EventController.SelectedCalendar], onToggle: @escaping (_: EventController.SelectedCalendar) -> Void, onDismiss: (() -> Void)? = nil) {
+    init(
+        _ calendars: [EventController.SelectedCalendar],
+        linkStates: [CalendarSourceKind: LinkState],
+        errors: [CalendarSourceKind: String] = [:],
+        onToggle: @escaping (_: EventController.SelectedCalendar) -> Void,
+        onLink: @escaping (_: CalendarSourceKind) -> Void = { _ in },
+        onUnlink: @escaping (_: CalendarSourceKind) -> Void = { _ in },
+        onDismiss: (() -> Void)? = nil
+    ) {
         self.calendars = calendars
+        self.linkStates = linkStates
+        self.errors = errors
         self.onToggle = onToggle
+        self.onLink = onLink
+        self.onUnlink = onUnlink
         self.onDismiss = onDismiss
     }
 
     func onDismiss(_ onDismiss: @escaping () -> Void) -> Self {
-        return CalendarsView(calendars, onToggle: onToggle, onDismiss: onDismiss)
+        var copy = self
+        copy.onDismiss = onDismiss
+        return copy
     }
 
-	
+    var linkedSources: [CalendarSourceKind] {
+        CalendarSourceKind.allCases.filter { linkStates[$0] == .linked }
+    }
+
+    var unlinkedSources: [CalendarSourceKind] {
+        CalendarSourceKind.allCases.filter { linkStates[$0] != .linked }
+    }
+
+    @ViewBuilder
+    func footer(for source: CalendarSourceKind) -> some View {
+        if let error = errors[source] {
+            Text(error).foregroundStyle(.red)
+        } else if source == .apple, linkedSources.contains(.google) {
+            Text("If your Google account is also added to Apple Calendar, uncheck those calendars here. Google Calendar events update faster.")
+        }
+    }
+
     var body: some View {
         NavigationStack {
-            List(calendars, id: \.id) { calendar in
-                Button(action: {
-                    onToggle(calendar)
-                }) {
-                    HStack {
-                        Image(systemName: calendar.isSelected ? "checkmark.circle.fill" : "checkmark.circle")
-                        Text(calendar.title)
+            List {
+                ForEach(linkedSources) { source in
+                    Section {
+                        ForEach(calendars.filter { $0.source == source }, id: \.id) { calendar in
+                            Button(action: {
+                                onToggle(calendar)
+                            }) {
+                                HStack {
+                                    Image(systemName: calendar.isSelected ? "checkmark.circle.fill" : "checkmark.circle")
+                                    Text(calendar.title)
+                                }
+                            }
+                        }
+                        if source == .google {
+                            Button(role: .destructive, action: { onUnlink(source) }) {
+                                Label("Sign out of Google", systemImage: "rectangle.portrait.and.arrow.right")
+                            }
+                        }
+                    } header: {
+                        Text(source.displayName)
+                    } footer: {
+                        footer(for: source)
+                    }
+                }
+
+                if !unlinkedSources.isEmpty {
+                    Section("Add Calendars") {
+                        ForEach(unlinkedSources) { source in
+                            LinkSourceButton(
+                                kind: source,
+                                state: linkStates[source] ?? .notLinked,
+                                error: errors[source],
+                                onLink: { onLink(source) }
+                            )
+                        }
                     }
                 }
             }
@@ -170,7 +331,11 @@ struct CalendarsView: View {
 struct EventsView: View {
     typealias EventAndPrev = (Event, Event?)
     let events: [Event]
-    let onCalendarsTap: (() -> Void)?
+    var onCalendarsTap: (() -> Void)?
+    /// No source has finished loading yet.
+    var isLoading = false
+    /// A calendar source failed; flagged on the Calendars button.
+    var hasErrors = false
 
     init(_ events: [Event], onCalendarsTap: (() -> Void)? = nil) {
         self.events = events
@@ -178,11 +343,28 @@ struct EventsView: View {
     }
 
     func onCalendarsTap(_ onCalendarsTap: @escaping () -> Void) -> Self {
-        return EventsView(events, onCalendarsTap: onCalendarsTap)
+        var copy = self
+        copy.onCalendarsTap = onCalendarsTap
+        return copy
+    }
+
+    func isLoading(_ isLoading: Bool) -> Self {
+        var copy = self
+        copy.isLoading = isLoading
+        return copy
+    }
+
+    func hasErrors(_ hasErrors: Bool) -> Self {
+        var copy = self
+        copy.hasErrors = hasErrors
+        return copy
     }
 
     var title: String {
-        "\(events.count) Upcoming Event" + (events.count == 1 ? "" : "s")
+        if isLoading {
+            return "Loading…"
+        }
+        return "\(events.count) Upcoming Event" + (events.count == 1 ? "" : "s")
     }
 
     // Title + symbol (Label) lets the system choose the representation:
@@ -201,7 +383,7 @@ struct EventsView: View {
                 Button(action: {
                     onCalendarsTap()
                 }) {
-                    Label("Calendars", systemImage: "calendar")
+                    Label("Calendars", systemImage: hasErrors ? "calendar.badge.exclamationmark" : "calendar")
                 }
             }
         }
@@ -227,7 +409,7 @@ struct EventsView: View {
 	func listItem(_ event: Event) -> some View {
 		ZStack {
 			GeometryReader { metrics in
-				if event.status == .accepted || event.status == .completed || event.status == .inProcess {
+				if event.status == .accepted {
 					if (event.hasStarted) {
 						HStack {
 							bgBar.frame(width: metrics.size.width * event.remainingPercent, height: metrics.size.height)
@@ -294,7 +476,18 @@ struct EventsView: View {
 
     var body: some View {
         ZStack {
-            if #available(iOS 27.1, *), isFolded || horizontalSizeClass == .regular {
+            if isLoading {
+                if hasErrors {
+                    VStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle")
+                        Text("Couldn't load events. Tap the calendar button for details.")
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding()
+                } else {
+                    ProgressView()
+                }
+            } else if #available(iOS 27.1, *), isFolded || horizontalSizeClass == .regular {
                 // Split arrangement: side by side when wider than tall, top/bottom
                 // when taller than wide, and each pane on its own side of the
                 // fold when partially folded. Today is leading/top.
@@ -379,7 +572,7 @@ struct EventsView_Upcoming_Previews: PreviewProvider {
         let now = Date()
         let calendar = Calendar.current
         let oneDay = 1440
-        let offsets: [(String, Int, Int, EKParticipantStatus)] = [
+        let offsets: [(String, Int, Int, AttendeeStatus)] = [
             ("Start the day off right, with a long meeting. ", -30, 30, .accepted),
             ("Something quick", 30, 60, .accepted),
             ("Meet with and discuss lots of interesting features and changes that may or may not have impact to users. ", 90, 150, .declined),
@@ -419,7 +612,7 @@ struct EventsView_Status_Previews: PreviewProvider {
     static var previews: some View {
         let now = Date()
         let calendar = Calendar.current
-        let offsets: [(Int, Int, EKParticipantStatus)] = [
+        let offsets: [(Int, Int, AttendeeStatus)] = [
             (-15, 15, .accepted),
 			(15, 30, .accepted),
             (30, 60, .tentative),
@@ -532,13 +725,15 @@ struct Calendars_Previews: PreviewProvider {
             EventController.SelectedCalendar(
                 isSelected: true,
                 title: "Selected Calendar",
-                id: "0"
+                id: "apple:0",
+                source: .apple
             ),
             EventController.SelectedCalendar(
                 isSelected: false,
                 title: "Ignored Calendar",
-                id: "1"
+                id: "apple:1",
+                source: .apple
             )
-        ], onToggle: { _ in })
+        ], linkStates: [.apple: .linked, .google: .notLinked], onToggle: { _ in })
     }
 }
